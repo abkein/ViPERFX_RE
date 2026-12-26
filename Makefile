@@ -1,11 +1,9 @@
 # ViPERFX_RE
-# Builds libv4a_re.so for Android via NDK/CMake and packages Magisk module
+# Build the legacy or AIDL driver with the Android NDK and package its module.
 
 # NDK: ANDROID_NDK_HOME > ANDROID_NDK_ROOT > ANDROID_HOME/ndk/<latest>
 ANDROID_NDK_HOME ?= $(or $(ANDROID_NDK_ROOT),$(wildcard $(ANDROID_HOME)/ndk/$(shell ls $(ANDROID_HOME)/ndk 2>/dev/null | sort -V | tail -1)))
-ifeq ($(ANDROID_NDK_HOME),)
-  $(warning ANDROID_NDK_HOME not set. Set it to your NDK installation path.)
-endif
+export ANDROID_NDK_HOME
 
 NDK_TOOLCHAIN := $(ANDROID_NDK_HOME)/build/cmake/android.toolchain.cmake
 MIN_SDK        := 21
@@ -30,12 +28,51 @@ MODULE_DIR     := module
 MODULE_OUT     := $(OUT_DIR)/magisk_module
 MODULE_ZIP     := $(OUT_DIR)/ViPER4Android-RE-$(VERSION_NAME).zip
 
-ADB_DEVICE     := $(shell adb devices 2>/dev/null | awk 'NR==2 && $$2=="device"{print $$1}')
-ADB            := adb$(if $(ADB_DEVICE), -s $(ADB_DEVICE),)
+ADB_DEVICE      = $(shell adb devices 2>/dev/null | awk 'NR==2 && $$2=="device"{print $$1}')
+ADB             = adb$(if $(ADB_DEVICE), -s $(ADB_DEVICE),)
 
 .PHONY: all clean libs module zip update-json deploy $(ALL_ABIS)
 
 all: libs
+
+# The AIDL HAL uses API 33 and C++20. Keep its build separate from the legacy driver.
+AIDL_VERSION_NAME := v2.1.2-local-binder.2
+AIDL_VERSION_CODE := 20261226
+AIDL_BUILD := $(BUILD_DIR)/aidl
+JOBS ?= 4
+
+.PHONY: aidl-layout aidl-prepare aidl-test aidl-libs aidl-zip
+
+aidl-layout:
+	python3 aidl/layout.py $(if $(APP_DIR),--app "$(APP_DIR)")
+
+aidl-test: aidl-layout
+	JOBS=$(JOBS) bash aidl/host-test.sh
+
+$(AIDL_BUILD)/generated/.ready: aidl/prepare.sh aidl/viper/fx/IViperControl.aidl
+	bash aidl/prepare.sh
+	@touch "$@"
+
+aidl-prepare: aidl-layout $(AIDL_BUILD)/generated/.ready
+
+aidl-libs: aidl-prepare
+	@test -f "$(NDK_TOOLCHAIN)" || { echo "Set ANDROID_NDK_HOME to the Android NDK directory" >&2; exit 1; }
+	@mkdir -p "$(OUT_DIR)"
+	@set -e; for abi in $(ABIS); do \
+		dir="$(AIDL_BUILD)/$$abi"; \
+		cmake -S aidl -B "$$dir" -DCMAKE_BUILD_TYPE="$(BUILD_TYPE)" \
+			-DCMAKE_TOOLCHAIN_FILE="$(NDK_TOOLCHAIN)" \
+			-DANDROID_ABI="$$abi" -DANDROID_PLATFORM=android-33 -DANDROID_STL=c++_static \
+			-DVERSION_NAME="$(AIDL_VERSION_NAME)" -DVERSION_CODE="$(AIDL_VERSION_CODE)"; \
+		cmake --build "$$dir" --parallel $(JOBS); \
+		"$(ANDROID_NDK_HOME)/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" \
+			--strip-unneeded -o "$(OUT_DIR)/libv4a_aidl_$$abi.so" "$$dir/libv4a_aidl.so"; \
+	done
+
+# The installer expects both architectures, even on a 64-bit-only phone.
+aidl-zip: ABIS := $(ALL_ABIS)
+aidl-zip: aidl-libs
+	bash aidl/package.sh "$(AIDL_VERSION_NAME)" "$(AIDL_VERSION_CODE)" "$(AIDL_BASE_ZIP)"
 
 # Build selected ABIs
 libs: $(ABIS)
@@ -119,6 +156,9 @@ help:
 	@echo "  - CMake"
 	@echo ""
 	@echo "Targets:"
+	@echo "  make aidl-test     Check app layout, Binder replay, queues and Dynamic EQ on Linux"
+	@echo "  make aidl-libs     Build libv4a_aidl.so (also requires Android SDK 37)"
+	@echo "  make aidl-zip      Package both AIDL libraries in a separate module"
 	@echo "  make libs          Build libv4a_re.so for all ABIs (default)"
 	@echo "  make arm64-v8a     Build for arm64 only"
 	@echo "  make armeabi-v7a   Build for arm32 only"
